@@ -44,19 +44,30 @@ async function load(file){
  const get=await unzip(await file.arrayBuffer());
  const sst=await get('xl/sharedStrings.xml');let strs=[];
  if(sst){strs=[...parseXml(sst).getElementsByTagName('si')].map(si=>[...si.getElementsByTagName('t')].map(t=>t.textContent).join(''));}
- const sheet=await get('xl/worksheets/sheet1.xml');if(!sheet)throw new Error('sheet1.xml not found');
- const doc=parseXml(sheet);const rows=[...doc.getElementsByTagName('row')];
+ const wb=parseXml(await get('xl/workbook.xml')),rels=parseXml(await get('xl/_rels/workbook.xml.rels'));
+ const target={};for(const r of rels.getElementsByTagName('Relationship'))target[r.getAttribute('Id')]=r.getAttribute('Target');
  const cells=row=>{const o={};for(const c of row.getElementsByTagName('c')){let v=c.getElementsByTagName('v')[0];v=v?v.textContent:'';
    const t=c.getAttribute('t');if(t==='s')v=strs[+v];else if(t==='inlineStr')v=[...c.getElementsByTagName('t')].map(x=>x.textContent).join('');
    o[colOf(c.getAttribute('r'))]=v;}return o;};
- const hdr=cells(rows[0]);
+ let best=null;
+ for(const s of wb.getElementsByTagName('sheet')){
+  let t=target[s.getAttribute('r:id')]||target[s.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships','id')];
+  if(!t)continue;t=t.replace(/^\//,'');if(!t.startsWith('xl/'))t='xl/'+t;
+  const x=await get(t);if(!x)continue;
+  const rs=[...parseXml(x).getElementsByTagName('row')];
+  for(let i=0;i<Math.min(rs.length,20);i++){const o=cells(rs[i]);
+   if(/req.*id/i.test(o['A']||'')){const score=Object.values(o).some(v=>/subsystem alloc/i.test(v||''))?2:1;
+    if(!best||score>best.score)best={name:s.getAttribute('name'),rows:rs,hi:i,hdr:o,score};break;}}
+  if(best&&best.score===2)break;
+ }
+ if(!best)throw new Error('No sheet found with a requirement ID header in column A');
+ const rows=best.rows.slice(best.hi),hdr=best.hdr;
  const find=(re,def)=>Object.keys(hdr).find(k=>re.test(hdr[k]||''))||def;
- const cA=find(/req.*id/i,'A'),cF=find(/applicable stage/i,'F'),cH=find(/subsystem alloc/i,'H');
- reqs=[];
+ const cA='A',cF=find(/applicable stage/i,'F'),cH=find(/subsystem alloc/i,'H'); reqs=[];
  for(const r of rows.slice(1)){const o=cells(r);if(!o[cH])continue;
   const subs=[...new Set(String(o[cH]).split(/[\r\n]+/).map(s=>s.trim()).filter(Boolean))];
   reqs.push({id:o[cA],stage:(o[cF]||'').trim(),subs});}
- $('status').textContent=`Loaded ${reqs.length} requirements with an allocation (columns: ID=${cA}, Stage=${cF}, Subsystem=${cH}).`;
+ $('status').textContent=`Loaded ${reqs.length} requirements with an allocation from tab "${best.name}" (columns: ID=${cA}, Stage=${cF}, Subsystem=${cH}).`;
  const set=new Set();reqs.forEach(r=>r.subs.forEach(s=>set.add(s)));
  names=[...set].sort((a,b)=>a.localeCompare(b));
  $('sel').innerHTML=names.map(n=>`<option>${n}</option>`).join('');
