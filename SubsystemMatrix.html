@@ -19,11 +19,48 @@ td.diag{background:#fff2cc;font-weight:600}td.hl{background:#d6ecff}td.zero{colo
  <span>Applicable stage (col F): <span id="stages"></span></span>
  <button id="csv" disabled>Export CSV</button> <button id="html" disabled>Export HTML report</button>
 </div>
+<div class="bar">
+ <label>Load another RVTM to check coverage (.xlsx): <input type="file" id="cfile" accept=".xlsx"></label>
+ <span id="covname"></span>
+ <button id="ccsv" disabled>Coverage CSV (selected subsystem)</button> <button id="callcsv" disabled>Coverage CSV (all subsystems)</button>
+</div>
+<div id="covout" class="wrap"></div>
 <div id="status"></div><div id="summary"></div><div class="wrap" id="out"></div>
 <div class="note"><b>How to read:</b> diagonal (yellow) = requirements allocated to that subsystem <i>only</i>; off-diagonal cell (R, C) = requirements allocated to <i>both</i> R and C (they may also include others). The last column, Total, is the number of requirements allocated to that subsystem (all stages ticked above). The selected subsystem X's row and column are highlighted.</div>
 <script>
 const $=id=>document.getElementById(id);
-let reqs=[],names=[];
+let reqs=[],names=[],srcName='RVTM',cov=null,covFile='';
+const fbase=n=>String(n||'').replace(/\.[^.]+$/,'').replace(/[\\/:*?"<>|]+/g,'_').trim()||'RVTM';
+const filled=v=>v!==undefined&&String(v).replace(/[\s|]+/g,'')!=='';
+async function loadCov(file){
+ const {best,cells}=await readRvtm(file),hdr=best.hdr,rows=best.rows.slice(best.hi+1).map(cells);
+ const sc=Object.keys(hdr).find(k=>/status/i.test(hdr[k]||''));
+ if(!sc)throw new Error('No "Status" column found in the second RVTM');
+ const flag='B',vals=rows.map(o=>String(o[flag]||'').trim()).filter(Boolean),useFlag=vals.length>=5&&vals.every(v=>v==='0'||v==='1');
+ cov=new Map();
+ for(const o of rows){const id=(o.A||'').trim();if(!id)continue;const e={c:filled(o[sc]),s:!useFlag||String(o[flag]||'').trim()==='1'},p=cov.get(id);
+  if(p){p.c=p.c||e.c;p.s=p.s||e.s;}else cov.set(id,e);}
+ covFile=fbase(file.name);
+ $('covname').textContent=`Coverage from "${best.name}" column ${sc} (Status)${useFlag?', only rows with column B = 1':''}; ${cov.size} requirements.`;
+ render();
+}
+function covState(r){if(!cov)return null;const e=cov.get(r.id);return e?(e.s?(e.c?1:0):-1):0;}
+function covTable(X,sc,order){
+ const items=sc.filter(r=>covState(r)!==-1);
+ const cnt=f=>{const l=items.filter(f),c=l.filter(r=>covState(r)===1).length;return[l.length,c,l.length-c];};
+ const cols=[...order.map(b=>cnt(r=>r.subs.includes(X)&&r.subs.includes(b)&&(b!==X||r.subs.length===1))),cnt(r=>r.subs.includes(X))];
+ const rows=[['Total',...cols.map(c=>c[0])],['Covered',...cols.map(c=>c[1])],['Not covered',...cols.map(c=>c[2])]];
+ return{head:['Coverage ('+X+')',...order,'Total'],rows};
+}
+function covOverall(sc){
+ const items=sc.filter(r=>covState(r)!==-1);
+ const row=(n,l)=>{const o=l.filter(r=>r.subs.length===1),s=l.filter(r=>r.subs.length>1),k=a=>a.filter(r=>covState(r)===1).length;
+  return[n,l.length,o.length,k(o),o.length-k(o),s.length,k(s),s.length-k(s),k(l),l.length-k(l)];};
+ return{head:['Subsystem','Total','Only','Only covered','Only not covered','Shared','Shared covered','Shared not covered','Covered','Not covered'],rows:[row('ALL',items),...names.map(n=>row(n,items.filter(r=>r.subs.includes(n))))]};
+}
+const tbl=d=>'<table><tr>'+d.head.map(h=>`<th>${h}</th>`).join('')+'</tr>'+d.rows.map(r=>'<tr>'+r.map((v,i)=>i?`<td>${v}</td>`:`<th class="row">${v}</th>`).join('')+'</tr>').join('')+'</table>';
+const csvOf=d=>[d.head,...d.rows].map(r=>r.map(c=>/[",\n]/.test(c)?'"'+String(c).replace(/"/g,'""')+'"':c).join(',')).join('\r\n');
+function dl(data,name,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type}));a.download=name;a.click();}
 async function inflate(u8){const ds=new DecompressionStream('deflate-raw');const w=ds.writable.getWriter();w.write(u8);w.close();return new Uint8Array(await new Response(ds.readable).arrayBuffer());}
 async function unzip(buf){
  const v=new DataView(buf),u8=new Uint8Array(buf);let e=u8.length-22;
@@ -40,7 +77,11 @@ async function unzip(buf){
 const colOf=r=>r.replace(/\d/g,'');
 function parseXml(s){return new DOMParser().parseFromString(s,'application/xml');}
 async function load(file){
- $('status').textContent='Reading…';
+ $('status').textContent='Reading…';srcName=fbase(file.name);cov=null;$('covname').textContent='';
+ const {best,cells}=await readRvtm(file);
+ return fill(best,cells);
+}
+async function readRvtm(file){
  const get=await unzip(await file.arrayBuffer());
  const sst=await get('xl/sharedStrings.xml');let strs=[];
  if(sst){strs=[...parseXml(sst).getElementsByTagName('si')].map(si=>[...si.getElementsByTagName('t')].map(t=>t.textContent).join(''));}
@@ -61,6 +102,9 @@ async function load(file){
   if(best&&best.score===2)break;
  }
  if(!best)throw new Error('No sheet found with a requirement ID header in column A');
+ return{best,cells};
+}
+function fill(best,cells){
  const rows=best.rows.slice(best.hi),hdr=best.hdr;
  const find=(re,def)=>Object.keys(hdr).find(k=>re.test(hdr[k]||''))||def;
  const cA='A',cF=find(/applicable stage/i,'F'),cH=find(/subsystem alloc/i,'H'); reqs=[];
@@ -94,7 +138,12 @@ function render(){
    h+=`<td class="${cl}">${v}</td>`;}h+=`<td class="${a===X?'sel':'diag'}">${m[a].__t}</td></tr>`;}
  $('out').innerHTML=h+'</table>';
  $('summary').innerHTML=`<b>${X}</b>: ${total} requirements in total; <b>${m[X][X]}</b> allocated to ${X} only; ${total-m[X][X]} shared with other subsystems.`;
+ $('ccsv').disabled=$('callcsv').disabled=!cov;
+ $('covout').innerHTML=cov?'<h3>Coverage – '+X+'</h3>'+tbl(covTable(X,sc,order))+'<h3>Coverage – all subsystems</h3>'+tbl(covOverall(sc))+'<p class="note">Requirements not found in the loaded RVTM count as not covered; rows with column B = 0 there are excluded.</p>':'';
 }
+$('cfile').onchange=e=>e.target.files[0]&&loadCov(e.target.files[0]).catch(err=>$('covname').textContent='Error: '+err.message);
+$('ccsv').onclick=()=>{const X=$('sel').value;dl(csvOf(covTable(X,compute().sc,[X,...names.filter(n=>n!==X)])),`${covFile}_Coverage_${X}.csv`,'text/csv');};
+$('callcsv').onclick=()=>dl(csvOf(covOverall(compute().sc)),`${covFile}_Coverage_all_subsystems.csv`,'text/csv');
 $('file').onchange=e=>e.target.files[0]&&load(e.target.files[0]).catch(err=>$('status').textContent='Error: '+err.message);
 $('sel').onchange=render;
 $('html').onclick=()=>{const X=$('sel').value;const{m,sc}=compute();const order=[X,...names.filter(n=>n!==X)];
@@ -115,8 +164,8 @@ $('html').onclick=()=>{const X=$('sel').value;const{m,sc}=compute();const order=
  +`<h1>Subsystem vs Subsystem Requirement Matrix &ndash; ${X}</h1><div class="meta">Generated ${new Date().toLocaleString()} &middot; Applicable stages: ${stages}</div>`
  +`<div class="cards"><div class="card"><b>${total}</b><span>Total allocated to ${X}</span></div><div class="card"><b>${only}</b><span>${X} only</span></div><div class="card"><b>${total-only}</b><span>Shared with others</span></div></div>`
  +t+`<div class="note"><b>How to read:</b> the yellow diagonal is the number of requirements allocated to that subsystem <i>only</i>. Any other cell (row, column) is the number of requirements allocated to <i>both</i>; blue shading is proportional to the count relative to ${X}'s total. The Total column is all requirements allocated to the row's subsystem.</div></body></html>`;
- const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([doc],{type:'text/html'}));a.download=`Matrix_${X}.html`;a.click();};
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([doc],{type:'text/html'}));a.download=`${srcName}_Matrix_${X}.html`;a.click();};
 $('csv').onclick=()=>{const X=$('sel').value;const{m}=compute();const order=[X,...names.filter(n=>n!==X)];
  const csv=['Subsystem,'+order.join(',')+',Total'].concat(order.map(a=>a+','+order.map(b=>m[a][b]).join(',')+','+m[a].__t)).join('\n');
- const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download=`Matrix_${X}.csv`;a.click();};
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download=`${srcName}_Matrix_${X}.csv`;a.click();};
 </script></body></html>
